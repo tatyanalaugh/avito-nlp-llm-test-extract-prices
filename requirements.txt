@@ -1,0 +1,11 @@
+pandas>=2.2
+numpy
+scikit-learn
+lightgbm
+catboost
+torch
+transformers
+peft
+bitsandbytes
+accelerate
+tqdm
