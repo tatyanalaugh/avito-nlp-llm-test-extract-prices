@@ -17,7 +17,7 @@
   * CSV с колонками chat_id, vertical, payload (как test.csv).
 
 Режимы:
-  predict    — инференс: CSV -> answer.csv
+  predict    — инференс: CSV -> answer.csv (моделью на GPU или из готовых вероятностей npz)
   calibrate  — разовый подбор порогов -> qwen_thr.json (нужны llm_*_fold0.npz и val.csv с target;
                режим --tune-on fold0 воспроизводит ноутбук, но требует точного совпадения фолдов)
 
@@ -25,6 +25,11 @@
   python qwen_infer.py calibrate --tune-on val --val val.csv \
          --npz llm_Qwen3_5-9B_L1536_E1_F5_S42_fold0.npz --out qwen_thr.json
 
+  # без GPU: готовые вероятности Qwen из npz
+  python qwen_infer.py predict --input test.csv --from-npz llm_Qwen3_5-9B_L1536_E1_F5_S42_fold0.npz \
+         --thr qwen_thr.json --output answer.csv
+
+  # с пересчётом на GPU (адаптер + базовая модель)
   python qwen_infer.py predict --input test.csv --adapter ./adapter --thr qwen_thr.json \
          --output answer.csv --check-npz llm_Qwen3_5-9B_L1536_E1_F5_S42_fold0.npz
 
@@ -594,16 +599,25 @@ def check_against_npz(probs: np.ndarray, npz_path: str, key: str) -> None:
 
 def run_inference(input_csv, output_csv, adapter_dir, thr, batch_size=4, use_4bit=True,
                   llm_name=LLM_NAME, ctx_tokenizer=CTX_TOKENIZER,
-                  check_npz=None, check_key="test", save_probs=None):
+                  check_npz=None, check_key="test", save_probs=None, from_npz=None, npz_key="test"):
     """input_csv (chat_id, vertical, payload) -> output_csv (chat_id, target_price).
-    thr — путь к JSON с порогами по вертикалям либо число. Возвращает (ответы, вероятности кандидатов)."""
+    thr — путь к JSON с порогами по вертикалям либо число.
+    from_npz — взять готовые вероятности из .npz[npz_key] вместо пересчёта моделью (GPU не нужен).
+    Возвращает (ответы, вероятности кандидатов)."""
     t0 = time.time()
     thr = load_thresholds(thr)
     chats = prepare_chats(read_csv_str(input_csv), "inf")
     cands = extract_candidates(chats)
     print(f"диалогов: {len(chats)}, кандидатов: {len(cands)}")
 
-    probs = compute_probs(chats, cands, adapter_dir, llm_name, ctx_tokenizer, batch_size, use_4bit)
+    if from_npz:
+        probs = np.load(from_npz)[npz_key].astype(float)
+        if len(probs) != len(cands):
+            raise SystemExit(f"в {os.path.basename(from_npz)}[{npz_key}] {len(probs)} вероятностей, а кандидатов во входном "
+                             f"файле {len(cands)}: это не тот набор данных или иначе извлечены кандидаты.")
+        print(f"вероятности взяты из {os.path.basename(from_npz)}[{npz_key}] (модель не запускалась)")
+    else:
+        probs = compute_probs(chats, cands, adapter_dir, llm_name, ctx_tokenizer, batch_size, use_4bit)
     if save_probs:
         np.save(save_probs, probs)
     if check_npz:
@@ -715,6 +729,8 @@ def main(argv=None):
     p.add_argument("--check-npz", help="llm_*_fold0.npz для сверки вероятностей")
     p.add_argument("--check-key", default="test", choices=["val", "test"], help="какой массив из npz сверять")
     p.add_argument("--save-probs", help="сохранить вероятности кандидатов в .npy")
+    p.add_argument("--from-npz", help="взять готовые вероятности из .npz вместо запуска модели (без GPU)")
+    p.add_argument("--npz-key", default="test", choices=["val", "test"], help="какой массив брать из --from-npz")
 
     c = sub.add_parser("calibrate", help="разовый подбор порогов -> qwen_thr.json")
     c.add_argument("--npz", required=True, help="llm_*_fold0.npz")
@@ -728,7 +744,7 @@ def main(argv=None):
     if a.cmd == "predict":
         run_inference(a.input, a.output, a.adapter, a.thr, a.batch_size, not a.no_4bit,
                       ctx_tokenizer=a.ctx_tokenizer, check_npz=a.check_npz, check_key=a.check_key,
-                      save_probs=a.save_probs)
+                      save_probs=a.save_probs, from_npz=a.from_npz, npz_key=a.npz_key)
     else:
         calibrate(a.npz, a.out, a.train, a.val, a.tune_on)
 
